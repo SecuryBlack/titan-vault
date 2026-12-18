@@ -1,6 +1,7 @@
 mod commands;
 mod config;
 mod engine;
+mod guard;
 mod state;
 mod storage;
 mod tui;
@@ -171,6 +172,46 @@ async fn run_cli_test(config_path: Option<&std::path::Path>) -> anyhow::Result<(
     Ok(())
 }
 
+async fn run_cli_restore_test(
+    args: &[String],
+    config_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let cfg = load_cli_config(config_path)?;
+    let storage = storage::StorageManager::new(&cfg)?;
+    let opt = |name: &str| {
+        args.iter()
+            .any(|a| a == name)
+            .then(|| required_option(args, name).map(String::from))
+            .transpose()
+    };
+    let opts = guard::restore_test::RestoreTestOptions {
+        mode: opt("--mode")?,
+        target: opt("--target")?,
+        sources: opt("--source")?.into_iter().collect(),
+        sample_files: opt("--sample-files")?
+            .map(|n| n.parse())
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("--sample-files must be a number"))?,
+    };
+    let report = guard::restore_test::run_and_record(&cfg, &storage, &opts, "manual").await;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !report.ok {
+        return Err(anyhow::anyhow!("restore test failed"));
+    }
+    Ok(())
+}
+
+async fn run_cli_guard(config_path: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let cfg = load_cli_config(config_path)?;
+    let storage = storage::StorageManager::new(&cfg)?;
+    let state = guard::check::run(&cfg, &storage).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&guard::status_json(&state))?
+    );
+    Ok(())
+}
+
 fn required_option<'a>(args: &'a [String], option: &str) -> anyhow::Result<&'a str> {
     args.iter()
         .position(|arg| arg == option)
@@ -274,6 +315,14 @@ fn handle_cli_args() {
                 };
                 cli_exit(rt.block_on(run_cli_prune(level, config_path.as_deref())));
             }
+            "restore-test" => {
+                let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+                cli_exit(rt.block_on(run_cli_restore_test(&args, config_path.as_deref())));
+            }
+            "guard" => {
+                let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+                cli_exit(rt.block_on(run_cli_guard(config_path.as_deref())));
+            }
             "test" => {
                 let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
                 cli_exit(rt.block_on(run_cli_test(config_path.as_deref())));
@@ -291,6 +340,9 @@ fn handle_cli_args() {
                       restore --target TARGET --snapshot PATH --destination NEW_PATH\n\
                                         Recover files or export SQL, never overwrite a destination\n\
                       prune             Apply retention to configured targets\n\
+                      restore-test [--mode sample|full] [--target T] [--source NAME] [--sample-files N]\n\
+                                        Restore the latest copies into a temp dir, verify and delete them\n\
+                      guard             Check immutability and the snapshot inventory, print findings\n\
                       test              Test connectivity to configured storage targets\n\
                       status            Query status socket and print JSON (from sb-agent-core)\n\
                       top               Monitor agent status live in terminal (from sb-agent-core)\n\

@@ -70,6 +70,13 @@ titanvault backup daily
 # List snapshots in a target and restore one to a new path
 titanvault snapshots --target cloudflare_r2
 titanvault restore --target cloudflare_r2 --snapshot <PATH> --destination /tmp/restore.sql
+
+# Restore test: restore the latest copies into a temp dir, verify them and delete them
+titanvault restore-test               # sample mode (full SQL dump + 20 files per archive)
+titanvault restore-test --mode full --target hetzner
+
+# Check immutability and the snapshot inventory (deleted, changed or missed copies)
+titanvault guard
 ```
 
 ---
@@ -122,6 +129,10 @@ region = "nbg1"
 access_key = "YOUR_ACCESS_KEY"
 secret_key = "YOUR_SECRET_KEY"
 prefix = "backups/securyblack"
+# Lock every uploaded copy (S3 Object Lock: AWS, MinIO, Backblaze B2, Wasabi, Hetzner).
+# The bucket must have been created with Object Lock; TitanVault never changes bucket settings.
+object_lock = { mode = "governance", retain_days = 30 }   # or "compliance"
+# append_only = true   # this key cannot delete: pruning is done outside the agent
 
 [targets.cloudflare_r2]
 enabled = true
@@ -130,7 +141,41 @@ bucket = "prod-backups"
 access_key = "YOUR_R2_ACCESS_KEY"
 secret_key = "YOUR_R2_SECRET_KEY"
 prefix = "backups"
+
+# Backup guard: immutability posture, restore tests and missing-copy alerts
+[guard]
+restore_test_enabled = true
+restore_test_cron = "30 4 15 * *"   # monthly
+restore_test_mode = "sample"         # or "full"
+restore_test_sample_files = 20
+restore_test_max_snapshot_bytes = 1073741824   # larger copies are skipped (downloaded in memory)
+restore_test_min_free_bytes = 1073741824       # always leave this much disk free
+check_enabled = true
+check_cron = "40 */6 * * *"
+report_findings = true               # send findings to SecuryBlack through the local Nexus
 ```
+
+### Backup guard
+
+- **Immutability.** With `object_lock`, each uploaded copy gets a retention lock until
+  `now + retain_days`. Pruning a locked copy only hides it (delete marker) until the lock
+  expires; add a lifecycle rule for non-current versions. `append_only = true` (S3 key
+  without delete permission, or a local folder with `chattr +a`) makes the agent skip
+  pruning on that target. The check reports a posture per target (`immutable`,
+  `append_only`, `mutable` or `unknown`) by reading the bucket's Object Lock and
+  versioning settings and the lock on the latest copy, or with a delete probe on its own
+  `.titanvault_immutability_probe` file. It never changes bucket settings.
+- **Restore test.** Monthly by default and on demand. Downloads the latest copy of each
+  source from one target (the one tested least recently), compares its sha256 with the
+  one recorded at upload, decrypts and decompresses it, writes the SQL dump (checking the
+  `pg_dump` header and end marker) and a sample of files (all in `full` mode) to a temp
+  dir under `/var/lib/titanvault/restore-tests`, reads them back, and deletes them. It
+  refuses to run without enough free disk.
+- **Alerts.** Copies that disappear or change without the agent pruning them, scheduled
+  backups that left no copy, retention or lock settings lowered, and targets that stop
+  being immutable. They go to SecuryBlack as findings (module `backup_guard`) and show in
+  `titanvault guard` and the `guard_status` command. State lives in
+  `/var/lib/titanvault/guard_state.json`.
 
 ---
 

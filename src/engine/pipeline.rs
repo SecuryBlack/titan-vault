@@ -39,6 +39,7 @@ impl BackupPipeline {
         if config.schedule.enabled {
             config.schedule.validate()?;
         }
+        config.guard.validate()?;
         let storage = Arc::new(StorageManager::new(&config)?);
         let crypto = if config.crypto.enabled {
             if let Some(passphrase) = &config.crypto.passphrase {
@@ -429,6 +430,7 @@ mod tests {
         cfg.targets.local = Some(LocalTargetConfig {
             enabled: true,
             path: dir.0.join("target"),
+            append_only: false,
         });
         cfg
     }

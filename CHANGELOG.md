@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Immutable copies**: `object_lock = { mode, retain_days }` on S3 targets locks every uploaded copy (S3 Object Lock, governance or compliance). `append_only = true` on S3 or local targets skips pruning there. The bucket is never reconfigured by the agent.
+- **Immutability posture**: per target `immutable`, `append_only`, `mutable` or `unknown`, from the bucket's Object Lock and versioning settings, the lock on the latest copy, or a delete probe.
+- **Restore test**: `titanvault restore-test` and the `restore_test` command (monthly by default, `[guard] restore_test_cron`). Restores the latest copies into a temp dir, checks the sha256 recorded at upload, the `pg_dump` markers and the restored files, then deletes them. Refuses to run without enough free disk.
+- **Missing-copy alerts**: `titanvault guard` and the `guard_status` command. Copies deleted or changed outside the agent's pruning, scheduled backups that left no copy, lowered retention or lock settings and lost immutability become findings (module `backup_guard`) sent through the local Nexus.
+
 ## [0.3.2] - 2026-11-14
 
 ### Security

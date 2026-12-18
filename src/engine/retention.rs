@@ -31,6 +31,13 @@ impl RetentionManager {
         retention: &RetentionConfig,
         selected_level: Option<&str>,
     ) -> Result<usize> {
+        if storage.get_target(target_id).is_some_and(|t| t.append_only) {
+            info!(
+                "Target '{}' is append-only: retention is applied outside the agent",
+                target_id
+            );
+            return Ok(0);
+        }
         info!("Running GFS retention pruning on target '{}'...", target_id);
         let snapshots = storage.list_snapshots(target_id).await?;
 
@@ -145,6 +152,7 @@ mod tests {
         cfg.targets.local = Some(crate::config::LocalTargetConfig {
             enabled: true,
             path: root.clone(),
+            append_only: false,
         });
         cfg.retention.keep_daily = 1;
         let storage = StorageManager::new(&cfg).unwrap();
