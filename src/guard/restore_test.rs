@@ -417,6 +417,7 @@ async fn run_inner(
 
     let dir = root.join(format!("run-{}", uuid::Uuid::new_v4()));
     {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -691,22 +692,25 @@ mod tests {
         .await;
         assert!(!r.ok);
         assert!(r.errors[0].contains("decryption failed"), "{:?}", r.errors);
-        let mut full_disk = e.cfg.clone();
-        full_disk.guard.restore_test_min_free_bytes = u64::MAX / 2;
-        let r = run(
-            &full_disk,
-            &p.storage(),
-            &RestoreTestOptions::default(),
-            "manual",
-        )
-        .await;
-        assert!(!r.ok);
-        assert!(
-            r.errors[0].contains("not enough free space"),
-            "{:?}",
-            r.errors
-        );
-        assert!(r.snapshots.is_empty());
+        // Sin statvfs (Windows) no se sabe el espacio libre y la prueba sigue con un aviso.
+        if cfg!(unix) {
+            let mut full_disk = e.cfg.clone();
+            full_disk.guard.restore_test_min_free_bytes = u64::MAX / 2;
+            let r = run(
+                &full_disk,
+                &p.storage(),
+                &RestoreTestOptions::default(),
+                "manual",
+            )
+            .await;
+            assert!(!r.ok);
+            assert!(
+                r.errors[0].contains("not enough free space"),
+                "{:?}",
+                r.errors
+            );
+            assert!(r.snapshots.is_empty());
+        }
     }
 
     #[test]
