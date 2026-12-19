@@ -62,7 +62,25 @@ impl CronExpression {
         })
     }
 
-    fn matches<T: chrono::TimeZone>(&self, now: &chrono::DateTime<T>) -> bool {
+    /// Última hora en punto de minuto `<= before` que casa con la expresión, buscando como
+    /// mucho `max_days` hacia atrás.
+    pub(crate) fn previous_fire<T: chrono::TimeZone>(
+        &self,
+        before: &chrono::DateTime<T>,
+        max_days: i64,
+    ) -> Option<chrono::DateTime<T>> {
+        let mut t = before.clone().with_second(0)?.with_nanosecond(0)?;
+        let limit = before.clone() - chrono::Duration::days(max_days);
+        while t > limit {
+            if self.matches(&t) {
+                return Some(t);
+            }
+            t -= chrono::Duration::minutes(1);
+        }
+        None
+    }
+
+    pub(crate) fn matches<T: chrono::TimeZone>(&self, now: &chrono::DateTime<T>) -> bool {
         let weekday = now.weekday().num_days_from_sunday();
         let day_match = self.fields[2].contains(&now.day());
         let weekday_match = self.fields[4].iter().any(|&d| d % 7 == weekday);
@@ -87,22 +105,76 @@ impl AutonomousScheduler {
         Self { state }
     }
 
+    /// Revisión de copias o restauración de prueba en segundo plano, sin frenar las copias.
+    fn spawn_guard_task(&self, restore_test: bool) {
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let Ok(_lock) = state.guard_lock.clone().try_lock_owned() else {
+                warn!("Backup guard task already running; skipping this run");
+                return;
+            };
+            let cfg = state.config.read().await.clone();
+            let storage = state.pipeline.read().await.storage();
+            if restore_test {
+                info!("Running scheduled restore test");
+                let r = crate::guard::restore_test::run_and_record(
+                    &cfg,
+                    &storage,
+                    &Default::default(),
+                    "scheduled",
+                )
+                .await;
+                if r.ok {
+                    info!(
+                        "Restore test OK: {} files checked in {:.1}s",
+                        r.files_checked, r.duration_secs
+                    );
+                } else {
+                    error!("Restore test failed: {:?}", r.errors);
+                }
+            }
+            if let Err(e) = crate::guard::check::run(&cfg, &storage).await {
+                error!("Backup guard check failed: {e:#}");
+            }
+        });
+    }
+
     pub async fn run(&self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
         info!("Starting five-level backup scheduler (host local timezone)");
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_run: HashMap<String, i64> = HashMap::new();
+        // Primera revisión de las copias a los 10 min de arrancar: si el servicio estuvo
+        // parado, así se ve enseguida qué copias no se hicieron.
+        let first_check = tokio::time::Instant::now() + Duration::from_secs(600);
+        let mut first_check_done = false;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
                     if *shutdown_rx.borrow() { break; }
-                    let (schedule, retention) = {
+                    let (schedule, retention, guard) = {
                         let cfg = self.state.config.read().await;
-                        (cfg.schedule.clone(), cfg.retention.clone())
+                        (cfg.schedule.clone(), cfg.retention.clone(), cfg.guard.clone())
                     };
-                    if !schedule.enabled { continue; }
                     let now = chrono::Local::now();
                     let minute = now.timestamp().div_euclid(60);
+                    let check_due = guard.check_enabled
+                        && ((!first_check_done && tokio::time::Instant::now() >= first_check)
+                            || (last_run.get("guard_check") != Some(&minute)
+                                && CronExpression::parse(&guard.check_cron).is_ok_and(|c| c.matches(&now))));
+                    if check_due {
+                        first_check_done = true;
+                        last_run.insert("guard_check".into(), minute);
+                        self.spawn_guard_task(false);
+                    }
+                    if guard.restore_test_enabled
+                        && last_run.get("restore_test") != Some(&minute)
+                        && CronExpression::parse(&guard.restore_test_cron).is_ok_and(|c| c.matches(&now))
+                    {
+                        last_run.insert("restore_test".into(), minute);
+                        self.spawn_guard_task(true);
+                    }
+                    if !schedule.enabled { continue; }
                     // Capture all matching levels before awaiting any backup. Serialize jobs;
                     // a long hourly job must not make another matching level disappear.
                     let mut due = Vec::new();
@@ -184,6 +256,21 @@ mod tests {
         assert!(!CronExpression::parse("0 3 * * 7")
             .unwrap()
             .matches(&at(1, 1, 3, 0)));
+    }
+    #[test]
+    fn previous_fire_finds_last_match() {
+        let cron = CronExpression::parse("0 2 * * *").unwrap();
+        assert_eq!(
+            cron.previous_fire(&at(3, 5, 1, 59), 3),
+            Some(at(3, 4, 2, 0))
+        );
+        assert_eq!(cron.previous_fire(&at(3, 5, 2, 0), 3), Some(at(3, 5, 2, 0)));
+        let yearly = CronExpression::parse("0 5 1 1 *").unwrap();
+        assert_eq!(
+            yearly.previous_fire(&at(3, 5, 1, 0), 400),
+            Some(at(1, 1, 5, 0))
+        );
+        assert_eq!(yearly.previous_fire(&at(3, 5, 1, 0), 10), None);
     }
     #[test]
     fn rejects_invalid_cron() {

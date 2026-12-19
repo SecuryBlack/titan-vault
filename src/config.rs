@@ -27,6 +27,139 @@ pub struct Config {
     pub sources: SourcesConfig,
     #[serde(default)]
     pub targets: TargetsConfig,
+    #[serde(default)]
+    pub guard: GuardConfig,
+}
+
+/// Copias inmutables, restauración probada y aviso si las copias desaparecen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardConfig {
+    /// Restauración de prueba periódica (por defecto, una vez al mes).
+    #[serde(default = "default_true")]
+    pub restore_test_enabled: bool,
+    #[serde(default = "default_restore_test_cron")]
+    pub restore_test_cron: String,
+    /// `sample` (por defecto): el volcado de BD entero y una muestra de ficheros de cada
+    /// archivo; `full`: todos los ficheros.
+    #[serde(default = "default_restore_test_mode")]
+    pub restore_test_mode: String,
+    #[serde(default = "default_restore_test_sample_files")]
+    pub restore_test_sample_files: usize,
+    /// Las copias más grandes que esto (comprimidas) no se prueban: se descargan en memoria.
+    #[serde(default = "default_restore_test_max_snapshot_bytes")]
+    pub restore_test_max_snapshot_bytes: u64,
+    /// Espacio que la prueba deja siempre libre en el disco de la carpeta temporal.
+    #[serde(default = "default_restore_test_min_free_bytes")]
+    pub restore_test_min_free_bytes: u64,
+    /// Carpeta temporal de la prueba (se crea y se borra en cada pasada).
+    #[serde(default)]
+    pub restore_test_dir: Option<PathBuf>,
+    /// Revisión del inventario de copias (desaparecidas, cambiadas, que no se hicieron).
+    #[serde(default = "default_true")]
+    pub check_enabled: bool,
+    #[serde(default = "default_check_cron")]
+    pub check_cron: String,
+    /// Mandar los hallazgos a SecuryBlack por el Nexus local.
+    #[serde(default = "default_true")]
+    pub report_findings: bool,
+    #[serde(default = "default_nexus_endpoint")]
+    pub nexus_endpoint: String,
+    /// Estado de la vigilancia (inventario, hallazgos, última prueba).
+    #[serde(default)]
+    pub state_path: Option<PathBuf>,
+}
+
+fn default_restore_test_cron() -> String {
+    "30 4 15 * *".into()
+}
+fn default_restore_test_mode() -> String {
+    "sample".into()
+}
+fn default_restore_test_sample_files() -> usize {
+    20
+}
+fn default_restore_test_max_snapshot_bytes() -> u64 {
+    1 << 30
+}
+fn default_restore_test_min_free_bytes() -> u64 {
+    1 << 30
+}
+fn default_check_cron() -> String {
+    "40 */6 * * *".into()
+}
+fn default_nexus_endpoint() -> String {
+    "http://127.0.0.1:4317".into()
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            restore_test_enabled: true,
+            restore_test_cron: default_restore_test_cron(),
+            restore_test_mode: default_restore_test_mode(),
+            restore_test_sample_files: default_restore_test_sample_files(),
+            restore_test_max_snapshot_bytes: default_restore_test_max_snapshot_bytes(),
+            restore_test_min_free_bytes: default_restore_test_min_free_bytes(),
+            restore_test_dir: None,
+            check_enabled: true,
+            check_cron: default_check_cron(),
+            report_findings: true,
+            nexus_endpoint: default_nexus_endpoint(),
+            state_path: None,
+        }
+    }
+}
+
+impl GuardConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        crate::engine::scheduler::CronExpression::parse(&self.restore_test_cron)
+            .map_err(|e| anyhow::anyhow!("Invalid restore_test_cron: {e}"))?;
+        crate::engine::scheduler::CronExpression::parse(&self.check_cron)
+            .map_err(|e| anyhow::anyhow!("Invalid check_cron: {e}"))?;
+        if !["sample", "full"].contains(&self.restore_test_mode.as_str()) {
+            anyhow::bail!("restore_test_mode must be 'sample' or 'full'");
+        }
+        Ok(())
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        if let Some(p) = &self.state_path {
+            return p.clone();
+        }
+        if cfg!(test) {
+            // Las pruebas nunca escriben en /var/lib.
+            return std::env::temp_dir()
+                .join(format!("titanvault-test-guard-{}.json", std::process::id()));
+        }
+        crate::guard::data_dir().join("guard_state.json")
+    }
+}
+
+/// Bloqueo de retención (S3 Object Lock) que el agente pone a cada copia que sube.
+/// Necesita un bucket creado con Object Lock; el agente nunca cambia el bucket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectLockConfig {
+    /// `governance` (se puede saltar con un permiso especial) o `compliance` (nadie puede
+    /// borrarla antes de tiempo, ni la cuenta raíz).
+    #[serde(default = "default_lock_mode")]
+    pub mode: String,
+    pub retain_days: u32,
+}
+
+fn default_lock_mode() -> String {
+    "governance".into()
+}
+
+impl ObjectLockConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !["governance", "compliance"].contains(&self.mode.as_str()) {
+            anyhow::bail!("object_lock.mode must be 'governance' or 'compliance'");
+        }
+        if self.retain_days == 0 || self.retain_days > 3650 {
+            anyhow::bail!("object_lock.retain_days must be between 1 and 3650");
+        }
+        Ok(())
+    }
 }
 
 fn default_version() -> String {
@@ -261,6 +394,14 @@ pub struct S3TargetConfig {
     pub secret_key: String,
     #[serde(default = "default_prefix")]
     pub prefix: String,
+    /// Bloqueo de retención en cada copia subida (S3 Object Lock, también B2, Wasabi,
+    /// MinIO o Hetzner con el bucket creado con bloqueo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_lock: Option<ObjectLockConfig>,
+    /// La clave de este destino no puede borrar (solo subir): el agente no poda aquí y la
+    /// retención la hace el proveedor (reglas de ciclo de vida) o una clave aparte.
+    #[serde(default)]
+    pub append_only: bool,
 }
 
 fn default_region() -> String {
@@ -287,6 +428,10 @@ pub struct LocalTargetConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub path: PathBuf,
+    /// Carpeta de solo añadir (`chattr +a`, NAS con instantáneas o SFTP con una clave sin
+    /// permiso de borrado): el agente no poda aquí; la retención la hace otra máquina.
+    #[serde(default)]
+    pub append_only: bool,
 }
 
 impl Default for Config {
@@ -301,6 +446,7 @@ impl Default for Config {
             retention: RetentionConfig::default(),
             sources: SourcesConfig::default(),
             targets: TargetsConfig::default(),
+            guard: GuardConfig::default(),
         }
     }
 }

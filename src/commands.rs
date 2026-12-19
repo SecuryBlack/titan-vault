@@ -417,6 +417,88 @@ pub fn build_command_registry(state: Arc<SharedVaultState>) -> CommandRegistry {
         });
     }
 
+    // 11. Comando: restore_test — restauración de prueba en una carpeta temporal que se
+    // borra al acabar (no deja datos descifrados ni toca orígenes ni bases de datos).
+    {
+        let st = state.clone();
+        registry.register(
+            "restore_test",
+            move |payload, progress_tx: ProgressSender| {
+                let st = st.clone();
+                async move {
+                    let opts: crate::guard::restore_test::RestoreTestOptions =
+                        match serde_json::from_value(payload.clone()) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                return CommandOutcome::failed(format!("Invalid payload: {e}"))
+                            }
+                        };
+                    let Ok(_lock) = st.guard_lock.clone().try_lock_owned() else {
+                        return CommandOutcome::failed(
+                            "A restore test or backup check is already running".to_string(),
+                        );
+                    };
+                    let _ = progress_tx.send(CommandProgress {
+                        command_id: "".to_string(),
+                        stage: "starting".to_string(),
+                        message: "Running restore test...".to_string(),
+                        percent: 10,
+                    });
+                    let cfg = st.config.read().await.clone();
+                    let storage = st.pipeline.read().await.storage();
+                    let report =
+                        crate::guard::restore_test::run_and_record(&cfg, &storage, &opts, "manual")
+                            .await;
+                    // Abre o cierra `restore_test_failed` en SecuryBlack ya, sin esperar a la revisión.
+                    if let Err(e) = crate::guard::nexus::flush(&cfg).await {
+                        tracing::debug!("guard: could not report findings: {e:#}");
+                    }
+                    let json = serde_json::to_string(&report).unwrap_or_default();
+                    if report.ok {
+                        CommandOutcome::ok(json)
+                    } else {
+                        CommandOutcome::failed(json)
+                    }
+                }
+            },
+        );
+    }
+
+    // 12. Comando: guard_status — postura de inmutabilidad, última prueba de restauración y
+    // hallazgos abiertos. Con `refresh: true` revisa antes los destinos.
+    {
+        let st = state.clone();
+        registry.register("guard_status", move |payload, _progress_tx| {
+            let st = st.clone();
+            async move {
+                let cfg = st.config.read().await.clone();
+                let refresh = payload
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if refresh {
+                    let Ok(_lock) = st.guard_lock.clone().try_lock_owned() else {
+                        return CommandOutcome::failed(
+                            "A restore test or backup check is already running".to_string(),
+                        );
+                    };
+                    let storage = st.pipeline.read().await.storage();
+                    if let Err(e) = crate::guard::check::run(&cfg, &storage).await {
+                        return CommandOutcome::failed(format!("Backup check failed: {e:#}"));
+                    }
+                }
+                match crate::guard::GuardState::load(&cfg.guard.state_file()) {
+                    Ok(state) => {
+                        let mut v = crate::guard::status_json(&state);
+                        v["config"] = serde_json::to_value(&cfg.guard).unwrap_or_default();
+                        CommandOutcome::ok(v.to_string())
+                    }
+                    Err(e) => CommandOutcome::failed(format!("Could not read guard state: {e:#}")),
+                }
+            }
+        });
+    }
+
     registry
 }
 
@@ -486,6 +568,15 @@ fn merge_config_update(mut cfg: Config, payload: &serde_json::Value) -> Result<C
     if let Some(c) = section(payload, "crypto")? {
         cfg.crypto = c;
     }
+    if let Some(g) = section::<crate::config::GuardConfig>(payload, "guard")? {
+        // El estado y el Nexus son del servidor: no se cambian desde fuera.
+        let keep = (
+            cfg.guard.state_path.clone(),
+            cfg.guard.nexus_endpoint.clone(),
+        );
+        cfg.guard = g;
+        (cfg.guard.state_path, cfg.guard.nexus_endpoint) = keep;
+    }
     if let Some(cloud) = payload.get("cloud") {
         if let Some(urls) = section(cloud, "heartbeat_urls")? {
             cfg.cloud.heartbeat_urls = urls;
@@ -543,6 +634,15 @@ mod tests {
         );
         assert_eq!(cfg.cloud.token.as_deref(), Some("secret"));
         assert_eq!(cfg.sources.filesystems.len(), 1);
+    }
+
+    #[test]
+    fn guard_update_cannot_redirect_state_or_nexus() {
+        let payload = json!({"guard": {"restore_test_cron": "0 3 1 * *", "state_path": "/tmp/evil", "nexus_endpoint": "http://evil.test"}});
+        let cfg = merge_config_update(base(), &payload).unwrap();
+        assert_eq!(cfg.guard.restore_test_cron, "0 3 1 * *");
+        assert!(cfg.guard.state_path.is_none());
+        assert_eq!(cfg.guard.nexus_endpoint, "http://127.0.0.1:4317");
     }
 
     #[test]

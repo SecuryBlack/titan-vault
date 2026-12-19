@@ -49,7 +49,7 @@ pub async fn restore_snapshot(
     })
 }
 
-fn validate_relative_path(name: &str) -> Result<()> {
+pub(crate) fn validate_relative_path(name: &str) -> Result<()> {
     if name.is_empty()
         || name.contains('\\')
         || name.contains(':')
@@ -66,15 +66,13 @@ fn validate_relative_path(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn recover_payload(
+/// Descifra (si es `.enc`) y descomprime una copia. Devuelve el nombre sin `.enc` y el
+/// contenido en claro (SQL o tar).
+pub(crate) fn decode_snapshot(
     config: &Config,
     name: &str,
     bytes: &[u8],
-    destination: &Path,
-) -> Result<(String, usize, usize)> {
-    if std::fs::symlink_metadata(destination).is_ok() {
-        return Err(anyhow!("recovery destination already exists"));
-    }
+) -> Result<(String, Vec<u8>)> {
     let (plain_name, compressed) = if let Some(base) = name.strip_suffix(".enc") {
         let passphrase = if let Some(pass) = &config.crypto.passphrase {
             pass.clone()
@@ -99,6 +97,20 @@ fn recover_payload(
         return Err(anyhow!("unsupported snapshot format"));
     }
     let raw = zstd::decode_all(&compressed[..]).context("decompress recovery snapshot")?;
+    Ok((plain_name.to_string(), raw))
+}
+
+fn recover_payload(
+    config: &Config,
+    name: &str,
+    bytes: &[u8],
+    destination: &Path,
+) -> Result<(String, usize, usize)> {
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(anyhow!("recovery destination already exists"));
+    }
+    let (plain_name, raw) = decode_snapshot(config, name, bytes)?;
+    let plain_name = plain_name.as_str();
     if plain_name.ends_with(".sql.zst") {
         if raw.is_empty() {
             return Err(anyhow!("empty SQL snapshot"));
@@ -199,6 +211,7 @@ mod tests {
         config.targets.local = Some(crate::config::LocalTargetConfig {
             enabled: true,
             path: root.clone(),
+            append_only: false,
         });
         config.crypto.passphrase = Some("test recovery password".into());
         let storage = StorageManager::new(&config).unwrap();

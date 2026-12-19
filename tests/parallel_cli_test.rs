@@ -26,9 +26,16 @@ paths = [{}]
 [targets.local]
 enabled = true
 path = {}
+[guard]
+state_path = {}
+report_findings = false
+restore_test_dir = {}
+restore_test_min_free_bytes = 0
 "#,
         quote(&input),
-        quote(&root.join("store"))
+        quote(&root.join("store")),
+        quote(&root.join("guard.json")),
+        quote(&root.join("restore-tests"))
     );
     fs::write(&config, &text).unwrap();
     let cfg = config.to_str().unwrap();
@@ -78,6 +85,21 @@ path = {}
     ])
     .status
     .success());
+    let out = run(&["restore-test", "--mode", "full", "--config", cfg]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["files_checked"], 1);
+    assert_eq!(report["snapshots"][0]["checksum"], "match");
+    let out = run(&["guard", "--config", cfg]);
+    assert!(out.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["targets"]["local"]["known_snapshots"], 1);
+    assert_eq!(status["last_restore_test"]["ok"], true);
     assert!(run(&["prune", "--level", "daily", "--config", cfg])
         .status
         .success());

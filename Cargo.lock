@@ -2684,6 +2684,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -3575,15 +3576,18 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "titan-vault"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chacha20poly1305",
  "chrono",
  "crossterm 0.28.1",
  "futures-util",
  "iana-time-zone",
+ "libc",
+ "md-5",
  "opendal",
  "rand 0.8.8",
  "ratatui",

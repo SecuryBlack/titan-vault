@@ -10,6 +10,8 @@ pub struct SharedVaultState {
     pub pipeline: RwLock<Arc<BackupPipeline>>,
     pub config_path: PathBuf,
     pub status_handle: Option<StatusHandle>,
+    /// Una sola tarea de vigilancia a la vez (revisión o restauración de prueba).
+    pub guard_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SharedVaultState {
@@ -24,6 +26,7 @@ impl SharedVaultState {
             pipeline: RwLock::new(pipeline),
             config_path,
             status_handle,
+            guard_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
